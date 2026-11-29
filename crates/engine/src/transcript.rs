@@ -375,6 +375,8 @@ fn generate_in_background(s: &mut Session, p: &Value, items: Vec<ItemId>) -> Res
                 bytes: 0,
                 render_fps: 0.0,
                 extra_files: Vec::new(),
+                encoder: None,
+                warnings: Vec::new(),
             }));
         };
         let t = match filmcraft_speech::load(&dir, &model) {

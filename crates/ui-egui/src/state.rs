@@ -526,6 +526,10 @@ pub struct UiState {
     /// Set VR Keyframe, ⌥⇧K) instead of Auto (it keyframes at once, and records while playing).
     #[serde(default)]
     pub vr_keyframing_manual: bool,
+    /// The last Copy / Cut took keyframes (Effect Controls), so Paste pastes keyframes wherever
+    /// the focus is now (but the Project panel), not clips.
+    #[serde(default, skip)]
+    pub keyframes_copied_last: bool,
     /// Effect Controls: the user's order of each effect type's parameters (effect id → parameter
     /// ids; the rest follow in the effect's own order).
     #[serde(default)]
@@ -584,6 +588,9 @@ pub struct UiState {
     /// Text panel: active tab ("Transcript" / "Captions" / "Graphics").
     #[serde(default = "captions_tab")]
     pub text_tab: String,
+    /// Script panel: selected document, lined rows, take and in-progress text edits.
+    #[serde(default)]
+    pub script: crate::panels::script::ScriptUi,
     /// Text panel: caption search filter.
     #[serde(default)]
     pub caption_search: String,
@@ -817,6 +824,8 @@ pub struct LinkMediaDraft {
     /// Rows the user set offline in this session of the dialog (item ids).
     pub skipped: Vec<u64>,
     pub message: String,
+    /// Original `media.relink` request awaiting explicit review of Script marks.
+    pub pending_script_mark_relink: Option<serde_json::Value>,
 }
 
 impl Default for LinkMediaDraft {
@@ -837,6 +846,7 @@ impl Default for LinkMediaDraft {
             candidate: None,
             skipped: vec![],
             message: String::new(),
+            pending_script_mark_relink: None,
         }
     }
 }
@@ -1094,6 +1104,7 @@ impl Default for UiState {
             effect_controls_split: 0.0,
             effect_controls_zoom: 1.0,
             vr_keyframing_manual: false,
+            keyframes_copied_last: false,
             param_order: Default::default(),
             vr_pending: None,
             effect_controls_view: 0.0,
@@ -1111,6 +1122,7 @@ impl Default for UiState {
             tts: Default::default(),
             export: Default::default(),
             text_tab: captions_tab(),
+            script: Default::default(),
             caption_search: String::new(),
             transcript_sel: None,
             transcript_search: String::new(),
