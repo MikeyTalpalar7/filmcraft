@@ -72,16 +72,18 @@ impl H264Profile {
 }
 
 /// Export ▸ Hardware encoding: whether H.264 may be encoded by the system's hardware video encoder
-/// (VideoToolbox on macOS, NVENC on NVIDIA GPUs on Windows) instead of FilmCraft's own encoder. Off
-/// by default: hardware encoders make different streams, and exports are otherwise byte-identical
-/// from run to run and machine to machine.
+/// (VideoToolbox on macOS, NVENC on NVIDIA GPUs on Windows) instead of FilmCraft's own encoder.
+/// Auto by default: once the picture is rendered quickly (360° footage through VR Reframe) the
+/// software encoder is what an export waits for, and the hardware stream looks the same (a
+/// vertical 4K VR Reframe export: 35 s instead of 52 s, 49 dB PSNR against the software one).
+/// Off gives the software encoder's byte-identical files, run to run and machine to machine.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum HardwareEncoding {
-    #[default]
     Off,
     /// Use the hardware encoder when the system has one and it takes the settings; otherwise the
     /// software encoder.
+    #[default]
     Auto,
 }
 

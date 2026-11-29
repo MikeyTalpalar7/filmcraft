@@ -843,9 +843,9 @@ mod tests {
         let (venc, declined) = taken(pick_encoder(&[factory(takes_in_hardware), factory(takes)], Format::H264, 64, 64, FrameRate::FPS_24, &auto));
         assert_eq!(venc.hardware(), Some("NVENC"));
         assert_eq!(software_fallback(&auto, venc.as_ref(), declined), None);
-        // Hardware encoding Off (the default), or Auto on a format no hardware encoder takes
+        // Hardware encoding Off, or Auto on a format no hardware encoder takes
         let (venc, _) = taken(pick_encoder(&[factory(takes)], Format::H264, 64, 64, FrameRate::FPS_24, &auto));
-        let off = ExportSettings { format: Format::H264, ..Default::default() };
+        let off = ExportSettings { format: Format::H264, hardware_encoding: HardwareEncoding::Off, ..Default::default() };
         let prores = ExportSettings { format: Format::ProRes, hardware_encoding: HardwareEncoding::Auto, ..Default::default() };
         assert_eq!(software_fallback(&off, venc.as_ref(), None), None);
         assert_eq!(software_fallback(&prores, venc.as_ref(), None), None);
