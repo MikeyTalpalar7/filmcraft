@@ -603,7 +603,11 @@ mod keyframe_clipboard_key_tests {
         // the playhead moved in the Timeline (the focus with it): ⌘V still pastes the keyframes
         app.ui.focused = PanelKind::Timeline;
         app.session.execute("playhead.set", json!({"seconds": 4.0})).unwrap();
-        press(&mut app, vec![Event::Key { key: Key::V, physical_key: Some(Key::V), pressed: true, repeat: false, modifiers: Modifiers::COMMAND }], Modifiers::COMMAND);
+        press(
+            &mut app,
+            vec![Event::Key { key: Key::V, physical_key: Some(Key::V), pressed: true, repeat: false, modifiers: Modifiers::COMMAND }],
+            Modifiers::COMMAND,
+        );
         assert_eq!(scale(&app).len(), 6, "pasted again after the focus moved");
         assert_eq!(app.session.active_sequence().unwrap().video_tracks.iter().map(|t| t.items.len()).sum::<usize>(), clips, "no clips pasted");
         app.ui.focused = PanelKind::EffectControls;
