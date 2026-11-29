@@ -222,6 +222,13 @@ pub fn installed(models_dir: &Path, m: &ModelInfo) -> bool {
     m.files.iter().all(|f| valid_file(&d.join(f.name), f))
 }
 
+/// All files present at their pinned size: a cheap check (no hashing) for a UI drawn every frame;
+/// [`installed`] is the full one.
+pub fn present(models_dir: &Path, m: &ModelInfo) -> bool {
+    let d = model_dir(models_dir, m);
+    m.files.iter().all(|f| valid_name(f.name) && std::fs::metadata(d.join(f.name)).is_ok_and(|md| md.is_file() && md.len() == f.size))
+}
+
 /// Bytes still to download for `m` (files already present are skipped).
 pub fn missing_bytes(models_dir: &Path, m: &ModelInfo) -> u64 {
     let d = model_dir(models_dir, m);

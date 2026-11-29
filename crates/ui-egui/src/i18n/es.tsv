@@ -3760,3 +3760,9 @@
 	Toggle Color Grading Section	Alternar sección de gradación de color
 	Color Grading Section	Sección de gradación de color
 	Read Video Scopes	Leer medidores de vídeo
+	Downloading…	Descargando…
+	Retry download	Reintentar la descarga
+	Download speech model	Descargar el modelo de voz
+	Download failed: {e}	Falló la descarga: {e}
+	First, a one-time {mb} MB speech model download.	Primero, una descarga única del modelo de voz ({mb} MB).
+	Transcribing…	Transcribiendo…

@@ -724,22 +724,58 @@ fn models(_: &mut Session, _: &Value) -> Result<Value> {
     }))
 }
 
-/// Download a catalogue model into `<data dir>/models` (feature `speech-download`). Hosts show
-/// the size, source and licence (`transcript.models`) and ask before running this.
-fn download_model(_: &mut Session, p: &Value) -> Result<Value> {
-    let id = str_p(p, "model").unwrap_or(filmcraft_speech::models::DEFAULT_MODEL);
-    let m = filmcraft_speech::models::find(id).ok_or_else(|| speech_err(SpeechError::UnknownModel(id.into())))?;
+/// The label of a speech-model download job; hosts find a running download by it.
+pub const DOWNLOAD_LABEL: &str = "Downloading speech model";
+
+/// The speech model `transcript.generate` would use (the preference, else the default) when this
+/// build can run it but its files are not on disk yet: what the host offers to download.
+pub fn missing_speech_model(s: &Session) -> Option<&'static filmcraft_speech::models::ModelInfo> {
+    if s.transcriber.is_some() || !speech_available() {
+        return None;
+    }
+    let m = filmcraft_speech::models::find(&s.prefs.media_analysis.whisper_model)
+        .or_else(|| filmcraft_speech::models::find(filmcraft_speech::models::DEFAULT_MODEL))?;
+    let dir = models_dir()?;
+    (!filmcraft_speech::models::present(&dir, m)).then_some(m)
+}
+
+/// Download a catalogue model (`model`, else the preferred one) into `<data dir>/models` as a
+/// background job (feature `speech-download`); `wait` runs it here. Hosts show the size, source
+/// and licence (`transcript.models`) and ask before running this.
+fn download_model(s: &mut Session, p: &Value) -> Result<Value> {
+    let id = str_p(p, "model").unwrap_or(&s.prefs.media_analysis.whisper_model).to_string();
+    let m = filmcraft_speech::models::find(&id).ok_or_else(|| speech_err(SpeechError::UnknownModel(id)))?;
     let dir = models_dir().ok_or_else(|| EngineError::Other("no data directory for speech models".into()))?;
-    #[cfg(feature = "speech-download")]
-    {
-        filmcraft_speech::models::download(&dir, m, &mut |_, _, _| true).map_err(speech_err)?;
-        Ok(json!({"model": m.id, "dir": filmcraft_speech::models::model_dir(&dir, m).to_string_lossy()}))
+    if filmcraft_speech::models::installed(&dir, m) {
+        return Ok(json!({"model": m.id, "job": null, "installed": true}));
     }
-    #[cfg(not(feature = "speech-download"))]
-    {
-        let _ = (m, dir);
-        Err(EngineError::Other("model downloads are not available in this build (built without the `speech-download` feature)".into()))
-    }
+    let wait = p.get("wait").and_then(Value::as_bool).unwrap_or(false);
+    let job = crate::narration::new_job(s, format!("{DOWNLOAD_LABEL} ({})", m.name));
+    job.progress.total.store(filmcraft_speech::models::missing_bytes(&dir, m), std::sync::atomic::Ordering::Relaxed);
+    let (prog, res) = (job.progress.clone(), job.result.clone());
+    let id = crate::narration::spawn(s, job, wait, "filmcraft-speech-download", move || {
+        let t0 = web_time::Instant::now();
+        let r = fetch_model(&dir, m, &prog);
+        crate::narration::finish(&prog, &res, r.map(|()| format!("{} installed", m.name)), t0);
+    })?;
+    Ok(json!({"model": m.id, "job": id, "installed": false}))
+}
+
+#[cfg(feature = "speech-download")]
+fn fetch_model(dir: &std::path::Path, m: &'static filmcraft_speech::models::ModelInfo, prog: &filmcraft_export::Progress) -> std::result::Result<(), String> {
+    use std::sync::atomic::Ordering;
+    let mut progress = |done: u64, total: u64, file: &str| {
+        prog.done.store(done, Ordering::Relaxed);
+        prog.total.store(total, Ordering::Relaxed);
+        *prog.status.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = format!("Downloading {file}");
+        !prog.cancel.load(Ordering::Relaxed)
+    };
+    filmcraft_speech::models::download(dir, m, &mut progress).map_err(|e| e.to_string())
+}
+
+#[cfg(not(feature = "speech-download"))]
+fn fetch_model(_: &std::path::Path, _: &'static filmcraft_speech::models::ModelInfo, _: &filmcraft_export::Progress) -> std::result::Result<(), String> {
+    Err("model downloads are not available in this build (built without the `speech-download` feature)".into())
 }
 
 pub fn commands() -> Vec<CommandSpec> {
@@ -766,7 +802,7 @@ pub fn commands() -> Vec<CommandSpec> {
         spec("transcript.inspect", "Inspect Transcript", &[], r#"{"paragraphGapSeconds":f?}"#, always, inspect, false),
         spec("transcript.search", "Search Transcript", &[], r#"{"query":str}"#, always, search, false),
         spec("transcript.models", "List Speech Models", &[], "{}", always, models, false),
-        spec("transcript.downloadModel", "Download Speech Model", &[], r#"{"model":"whisper-base"?}"#, can_download, download_model, true),
+        spec("transcript.downloadModel", "Download Speech Model", &[], r#"{"model":"whisper-small"?,"wait":bool?}"#, can_download, download_model, false),
         spec("transcript.select", "Mark Selected Text", &[], r#"{"from":word,"to":word?}"#, has_transcript, select, true),
         spec("transcript.extract", "Extract Selected Text", &[], r#"{"from":word,"to":word?}"#, has_transcript, |s, p| extract_or_lift(s, p, true), true),
         spec("transcript.lift", "Lift Selected Text", &[], r#"{"from":word,"to":word?}"#, has_transcript, |s, p| extract_or_lift(s, p, false), true),

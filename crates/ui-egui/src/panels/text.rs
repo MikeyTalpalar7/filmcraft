@@ -573,21 +573,12 @@ fn transcript(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         let c = rect.center();
         icons::paint(ui.painter(), Rect::from_center_size(c - vec2(0.0, 70.0), vec2(40.0, 40.0)), Icon::Captions, t.text_dim);
         ui.painter().text(c - vec2(0.0, 30.0), Align2::CENTER_CENTER, tl!("Transcribe sequence"), Tokens::semibold(16.0), t.text);
-        // a transcription running in the background: its progress in place of the button
-        let running = app.session.transcribe_jobs.iter().find_map(|pj| {
-            let j = app.session.jobs.iter().find(|j| j.id == pj.job())?;
-            let st = j.progress.status.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-            Some(format!("{st}… {:.0}%", j.progress.fraction() * 100.0))
-        });
-        if running.is_some() {
+        let st = transcribe_state(app);
+        if st.busy {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
         }
-        let available = filmcraft_speech_available(app) && running.is_none();
-        let note = match &running {
-            Some(r) => r.as_str(),
-            None if available => tl!("Speech-to-text turns the dialogue into editable text."),
-            None => tl!("This build has no speech-to-text; import a transcript with transcript.set."),
-        };
+        let available = st.cmd.is_some();
+        let note = st.note.as_str();
         ui.painter().text(c - vec2(0.0, 8.0), Align2::CENTER_CENTER, note, Tokens::ui(12.0), t.text_dim);
         let r = Rect::from_center_size(c + vec2(0.0, 26.0), vec2(200.0, 26.0));
         // without speech-to-text the button is shown disabled: it looked ready and a click did
@@ -599,14 +590,13 @@ fn transcript(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
             (true, false) => t.accent,
         };
         ui.painter().rect_filled(r, 13.0, fill);
-        let label = if running.is_some() { tl!("Transcribing…") } else { tl!("Transcribe") };
-        ui.painter().text(r.center(), Align2::CENTER_CENTER, label, Tokens::semibold(12.0), if available { Color32::WHITE } else { t.text_dim });
+        ui.painter().text(r.center(), Align2::CENTER_CENTER, st.label, Tokens::semibold(12.0), if available { Color32::WHITE } else { t.text_dim });
         app.auto.add("text.transcript.generate", r, "Transcribe");
         if let Some(e) = app.auto.elements.last_mut() {
             e.enabled = Some(available);
         }
-        if available && resp.clicked() {
-            actions.push(("transcript.generate".into(), json!({})));
+        if let (Some(cmd), true) = (st.cmd, resp.clicked()) {
+            actions.push((cmd.into(), json!({})));
         } else if !available {
             resp.on_hover_text(note);
         }
@@ -690,6 +680,61 @@ fn transcript(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         }
     });
     run(app, ui, actions);
+}
+
+/// What the empty transcript's button does: transcribe, download the speech model first, or
+/// nothing (a job running, no speech-to-text in this build).
+struct TranscribeState {
+    note: String,
+    label: &'static str,
+    cmd: Option<&'static str>,
+    busy: bool,
+}
+
+/// The progress of the first running job whose label starts with `label`, else the error of the
+/// last finished one.
+fn job_line(app: &FilmcraftApp, label: &str) -> (Option<String>, Option<String>) {
+    use std::sync::atomic::Ordering;
+    let jobs = || app.session.jobs.iter().filter(|j| j.label.starts_with(label));
+    let running = jobs().find(|j| !j.progress.finished.load(Ordering::Relaxed)).map(|j| {
+        let st = j.progress.status.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        format!("{st}… {:.0}%", j.progress.fraction() * 100.0)
+    });
+    let failed = jobs().next_back().and_then(|j| j.progress.error.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone());
+    (running, failed)
+}
+
+fn transcribe_state(app: &FilmcraftApp) -> TranscribeState {
+    let running = app.session.transcribe_jobs.iter().find_map(|pj| {
+        let j = app.session.jobs.iter().find(|j| j.id == pj.job())?;
+        let st = j.progress.status.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        Some(format!("{st}… {:.0}%", j.progress.fraction() * 100.0))
+    });
+    if let Some(note) = running {
+        return TranscribeState { note, label: tl!("Transcribing…"), cmd: None, busy: true };
+    }
+    if !filmcraft_speech_available(app) {
+        let note = tl!("This build has no speech-to-text; import a transcript with transcript.set.").to_string();
+        return TranscribeState { note, label: tl!("Transcribe"), cmd: None, busy: false };
+    }
+    let Some(m) = filmcraft_engine::transcript::missing_speech_model(&app.session) else {
+        let note = tl!("Speech-to-text turns the dialogue into editable text.").to_string();
+        return TranscribeState { note, label: tl!("Transcribe"), cmd: Some("transcript.generate"), busy: false };
+    };
+    match job_line(app, filmcraft_engine::transcript::DOWNLOAD_LABEL) {
+        (Some(note), _) => TranscribeState { note, label: tl!("Downloading…"), cmd: None, busy: true },
+        (None, Some(e)) => TranscribeState {
+            note: format!("{} {e}", tl!("Download failed:")),
+            label: tl!("Retry download"),
+            cmd: Some("transcript.downloadModel"),
+            busy: false,
+        },
+        (None, None) => {
+            let mb = m.size() / 1_000_000;
+            let note = tlf!("First, a one-time {mb} MB speech model download.", mb);
+            TranscribeState { note, label: tl!("Download speech model"), cmd: Some("transcript.downloadModel"), busy: false }
+        }
+    }
 }
 
 fn filmcraft_speech_available(app: &FilmcraftApp) -> bool {
