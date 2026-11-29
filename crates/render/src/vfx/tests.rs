@@ -1926,3 +1926,33 @@ fn split_screen_shows_two_views_and_swaps_them() {
         assert!(o.px.iter().all(|c| c.is_finite()));
     }
 }
+
+/// VR Reframe's coarse map gives the picture the exact per-pixel work gives (within a hair), for
+/// normal, wide and little-planet views, turned and rolled, across the ±180° seam and the poles.
+#[test]
+fn reframe_map_matches_the_exact_reframe() {
+    let (w, h) = (1024usize, 512usize);
+    // a source with detail everywhere
+    let mut src = Image::new(w, h);
+    for y in 0..h {
+        for x in 0..w {
+            let c = texture(x as f64 * 0.37, y as f64 * 0.41);
+            src.px[(y * w + x) * 4..(y * w + x) * 4 + 4].copy_from_slice(&[c[0], c[1], c[2], 1.0]);
+        }
+    }
+    for (view, fov, pan, tilt, roll) in
+        [(0, 90.0, 0.0, 0.0, 0.0), (0, 120.0, 178.0, 20.0, 10.0), (0, 60.0, -90.0, -70.0, -30.0), (1, 100.0, 30.0, 0.0, 0.0), (0, 200.0, 45.0, 10.0, 0.0)]
+    {
+        let mut e = inst("vr_reframe");
+        set(&mut e, "view", ParamValue::Choice(view));
+        setf(&mut e, "fov", fov);
+        setf(&mut e, "pan", pan);
+        setf(&mut e, "tilt", tilt);
+        setf(&mut e, "roll", roll);
+        let fast = run("vr_reframe", &e, &src, &cx());
+        let mut exact = src.clone();
+        super::immersive::reframe_exact(&mut exact, &e, &cx());
+        let diff: f64 = fast.px.iter().zip(&exact.px).map(|(a, b)| f64::from((a - b).abs())).sum::<f64>() / fast.px.len() as f64;
+        assert!(diff < 1.0 / 512.0, "view {view} fov {fov} pan {pan} tilt {tilt} roll {roll}: mean difference {diff}");
+    }
+}

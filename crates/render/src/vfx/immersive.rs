@@ -423,6 +423,16 @@ pub fn reframe_fill(item: &filmcraft_project::TrackItem, seq: (u32, u32), src: (
 /// Split Screen shows a second view (B, with its own View, Lens, Field of View and aim) under or
 /// beside the first, each filling its part of the frame; the Order can be keyframed to swap them.
 fn reframe(img: &mut Image, e: &EffectInstance, cx: &FxCtx, layout: u32) {
+    reframe_with(img, e, cx, layout, true);
+}
+
+/// VR Reframe working out every pixel exactly (no [`ReframeMap`]), to check the map against.
+#[cfg(test)]
+pub(crate) fn reframe_exact(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
+    reframe_with(img, e, cx, 0, false);
+}
+
+fn reframe_with(img: &mut Image, e: &EffectInstance, cx: &FxCtx, layout: u32, use_map: bool) {
     use super::reframe_motion::{choice_morph, reframe_value};
     let deg = |id| reframe_value(e, id, cx.t);
     let target = match (layout, cx.env) {
@@ -455,6 +465,9 @@ fn reframe(img: &mut Image, e: &EffectInstance, cx: &FxCtx, layout: u32) {
         // the view runs a pixel past its edge, so a view whose edge falls between pixels (drawn
         // smaller, then enlarged by Motion) has no see-through rim
         let (mx, my) = (1.0 / tw, 1.0 / th);
+        let frame = ViewFrame { x0, y0, tw, th };
+        // one view: read through a coarse map of where it looks (most of the work)
+        let map = if split.is_none() && use_map { Some(ReframeMap::new(&src, &a, shape, &frame, w, h)) } else { None };
         v.px.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
             for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 let (fx, fy) = ((x as f64 + 0.5 - x0) / tw, (y as f64 + 0.5 - y0) / th);
@@ -464,12 +477,98 @@ fn reframe(img: &mut Image, e: &EffectInstance, cx: &FxCtx, layout: u32) {
                     [0.0; 4]
                 } else if let Some((b, sp)) = &split {
                     split_px(&src, (&a, b), sp, shape, (fx, fy), th / tw)
+                } else if let Some(c) = map.as_ref().and_then(|m| m.read(&src, x, y)) {
+                    c
                 } else {
                     shade(&src, &a, shape, fx * 2.0 - 1.0, (1.0 - fy * 2.0) * th / tw)
                 };
             }
         });
     });
+}
+
+/// Where a reframed view sits in its layer (pixels): its corner and size.
+struct ViewFrame {
+    x0: f64,
+    y0: f64,
+    tw: f64,
+    th: f64,
+}
+
+/// Grid step (layer pixels) of a [`ReframeMap`].
+const REFRAME_GRID: usize = 8;
+
+/// Where one VR Reframe view reads its source, at every [`REFRAME_GRID`]th pixel across and down
+/// (source pixel x, y), for the pixels between to take the bilinear mix of the four around them
+/// instead of working out a direction, a turn and a longitude / latitude each (the trigonometry
+/// that was most of reframing). Cells where that would show are worked out exactly: near the
+/// poles (longitude swings), along the view's edges, and where a lens fades out or can't reach.
+struct ReframeMap {
+    gw: usize,
+    /// (x, y) per grid point; NaN where the view shows nothing or only part there.
+    nodes: Vec<[f64; 2]>,
+    /// Per cell: whether its pixels may be read through the grid.
+    smooth: Vec<bool>,
+}
+
+impl ReframeMap {
+    fn new(src: &Image, cam: &Cam, shape: Shape, f: &ViewFrame, w: usize, h: usize) -> Self {
+        let (gw, gh) = (w.saturating_sub(1) / REFRAME_GRID + 2, h.saturating_sub(1) / REFRAME_GRID + 2);
+        let (sw, sh) = (src.w as f64, src.h as f64);
+        let mut nodes = vec![[f64::NAN; 2]; gw * gh];
+        nodes.par_chunks_mut(gw).enumerate().for_each(|(gj, row)| {
+            for (gi, n) in row.iter_mut().enumerate() {
+                let (fx, fy) = (((gi * REFRAME_GRID) as f64 + 0.5 - f.x0) / f.tw, ((gj * REFRAME_GRID) as f64 + 0.5 - f.y0) / f.th);
+                if !((0.0..=1.0).contains(&fx) && (0.0..=1.0).contains(&fy)) {
+                    continue;
+                }
+                if let Some((d, alpha)) = morph_dir(fx * 2.0 - 1.0, (1.0 - fy * 2.0) * f.th / f.tw, cam.fov, cam.lenses, shape)
+                    && alpha >= 1.0
+                {
+                    let (lon, lat) = lonlat(mvec(&cam.r, d));
+                    *n = [(lon / TAU + 0.5) * sw, (0.5 - lat / PI) * sh];
+                }
+            }
+        });
+        // a cell is smooth when its four corners are all there, away from the poles, and turn
+        // little (after taking the ±180° seam out of their x)
+        let pole = sh * (8.0 / 180.0);
+        let smooth = (0..(gw - 1) * (gh - 1))
+            .map(|c| {
+                let (gi, gj) = (c % (gw - 1), c / (gw - 1));
+                let k = [nodes[gj * gw + gi], nodes[gj * gw + gi + 1], nodes[(gj + 1) * gw + gi], nodes[(gj + 1) * gw + gi + 1]];
+                if k.iter().any(|n| !n[0].is_finite() || n[1] < pole || n[1] > sh - pole) {
+                    return false;
+                }
+                let x = k.map(|n| unwrap_x(n[0], k[0][0], sw));
+                let (lo, hi) = x.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+                hi - lo < sw / 16.0
+            })
+            .collect();
+        ReframeMap { gw, nodes, smooth }
+    }
+
+    /// The colour at layer pixel (`x`, `y`) through the grid, or None when its cell is worked out
+    /// exactly.
+    fn read(&self, src: &Image, x: usize, y: usize) -> Option<[f32; 4]> {
+        let (gi, gj) = (x / REFRAME_GRID, y / REFRAME_GRID);
+        if !*self.smooth.get(gj * (self.gw - 1) + gi)? || gi + 1 >= self.gw {
+            return None;
+        }
+        let n = |i: usize, j: usize| self.nodes.get(j * self.gw + i).copied();
+        let (a, b, c, d) = (n(gi, gj)?, n(gi + 1, gj)?, n(gi, gj + 1)?, n(gi + 1, gj + 1)?);
+        let sw = src.w as f64;
+        let ux = |p: [f64; 2]| unwrap_x(p[0], a[0], sw);
+        let (tx, ty) = (((x % REFRAME_GRID) as f64 + 0.0) / REFRAME_GRID as f64, ((y % REFRAME_GRID) as f64) / REFRAME_GRID as f64);
+        let top = (ux(a) + (ux(b) - ux(a)) * tx, a[1] + (b[1] - a[1]) * tx);
+        let bot = (ux(c) + (ux(d) - ux(c)) * tx, c[1] + (d[1] - c[1]) * tx);
+        Some(sample_wrap(src, top.0 + (bot.0 - top.0) * ty, top.1 + (bot.1 - top.1) * ty))
+    }
+}
+
+/// `x` moved by whole turns (`w` pixels) to within half a turn of `near`.
+fn unwrap_x(x: f64, near: f64, w: f64) -> f64 {
+    if w <= 0.0 { x } else { near + (x - near + w * 0.5).rem_euclid(w) - w * 0.5 }
 }
 
 /// Run `f` on each view of the frame layout.
