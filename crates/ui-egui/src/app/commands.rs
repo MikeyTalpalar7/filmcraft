@@ -114,4 +114,42 @@ mod native_menu_tests {
         }
         assert_eq!(last(&sent, "edit.undo"), Some(false), "Undo stays the project's");
     }
+
+    /// Copy / Cut with keyframes selected in Effect Controls, and Paste after copying keyframes,
+    /// stay enabled with no clip selected or copied: AppKit drops a disabled item's ⌘C / ⌘V.
+    #[test]
+    fn native_edit_items_follow_keyframe_copy_and_paste() {
+        let sent: Rc<RefCell<Vec<Vec<menus::MenuItem>>>> = Rc::default();
+        let mut app = FilmcraftApp::new(Session::default());
+        let sink = sent.clone();
+        app.hooks.menu_changed = Some(Box::new(move |items: &[menus::MenuItem]| sink.borrow_mut().push(items.to_vec())));
+        let ctx = egui::Context::default();
+        let last = |sent: &Rc<RefCell<Vec<Vec<menus::MenuItem>>>>, id: &str| sent.borrow().last().and_then(|items| enabled(items, id));
+        app.session.execute("file.newSequence", json!({"width":16,"height":16})).unwrap();
+        app.sync_native_menu(&ctx);
+        assert_eq!(last(&sent, "edit.copy"), Some(false), "nothing selected to copy");
+        assert_eq!(last(&sent, "edit.paste"), Some(false), "nothing copied");
+
+        app.ui.focused = crate::dock::PanelKind::EffectControls;
+        app.ui.keyframe_selection = vec![crate::state::KeyframeRef { clip: 1, effect: 0, param: "x".into(), mask: None, time: filmcraft_time::Tick::ZERO }];
+        app.sync_native_menu(&ctx);
+        assert_eq!(last(&sent, "edit.copy"), Some(true), "keyframes selected in Effect Controls");
+        assert_eq!(last(&sent, "edit.cut"), Some(true));
+
+        app.ui.keyframe_selection.clear();
+        app.ui.keyframes_copied_last = true;
+        app.session.state.keyframe_clipboard = vec![filmcraft_engine::keyframe_clipboard::CopiedKeyframe {
+            clip: 1,
+            effect_index: 0,
+            effect: "transform".into(),
+            mask: None,
+            param: "x".into(),
+            offset: filmcraft_time::Tick::ZERO,
+            key: filmcraft_project::Keyframe::new(filmcraft_time::Tick::ZERO, filmcraft_project::ParamValue::Float(1.0)),
+        }];
+        app.ui.focused = crate::dock::PanelKind::Timeline;
+        app.sync_native_menu(&ctx);
+        assert_eq!(last(&sent, "edit.paste"), Some(true), "keyframes copied, focus on the Timeline");
+        assert_eq!(last(&sent, "edit.copy"), Some(false));
+    }
 }

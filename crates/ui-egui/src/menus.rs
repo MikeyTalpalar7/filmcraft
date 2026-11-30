@@ -307,6 +307,17 @@ fn keyframe_and_vr_commands(app: &mut FilmcraftApp, ctx: &egui::Context, id: &st
     None
 }
 
+/// Edit ▸ Copy / Cut / Paste that act on keyframes ([`keyframe_and_vr_commands`]): enabled
+/// although no clip is selected or copied, as AppKit does not send a disabled item's command and
+/// ⌘C / ⌘V would do nothing.
+fn keyframe_edit_enabled(app: &FilmcraftApp, id: &str) -> bool {
+    match id {
+        "edit.copy" | "edit.cut" => app.ui.focused == PanelKind::EffectControls && !app.ui.keyframe_selection.is_empty(),
+        "edit.paste" => app.ui.keyframes_copied_last && app.ui.focused != PanelKind::Project && !app.session.state.keyframe_clipboard.is_empty(),
+        _ => false,
+    }
+}
+
 /// File ▸ Export ▸ Trimmed Original without a path: a save dialog named after the Source clip.
 fn trimmed_original_dialog(app: &mut FilmcraftApp, params: &Value) -> Result<Value, String> {
     let src = app.session.state.source_item.and_then(|i| app.session.project.item(i)).and_then(|it| match &it.kind {
@@ -1210,6 +1221,9 @@ pub fn menu_items(app: &FilmcraftApp) -> Vec<MenuItem> {
             "app.language.swedish" => it.checked = Some(app.ui.language == crate::i18n::Language::Sv),
             "app.language.turkish" => it.checked = Some(app.ui.language == crate::i18n::Language::Tr),
             _ => {}
+        }
+        if keyframe_edit_enabled(app, &it.id) {
+            it.enabled = true;
         }
         if let Some(on) = engine_toggle(&app.session, &it.id) {
             it.checked = Some(on);
