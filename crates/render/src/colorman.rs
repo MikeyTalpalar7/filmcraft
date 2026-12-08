@@ -89,6 +89,41 @@ pub fn decode(project: &Project, item: ItemId, frame: &VideoFrame, n: usize, pip
     img
 }
 
+/// [`decode`] for the rectangles `parts` of the decimated picture only, laid side by side (in
+/// order, all as tall as the first): what [`decode`] gives at those positions.
+pub fn decode_parts(project: &Project, item: ItemId, frame: &VideoFrame, n: usize, pipe: &ColorPipeline, parts: &[filmcraft_frame::Region]) -> Image {
+    let cs = source_space(project, item, frame);
+    let managed = needs_management(pipe, cs, frame);
+    let range = match frame.data {
+        filmcraft_frame::PixelData::Rgba8(_) | filmcraft_frame::PixelData::RgbaF32(_) => Range::Full,
+        _ => frame.color.range,
+    };
+    let t = managed.then(|| input_transform(cs, range, pipe, source_peak_nits(project, item)));
+    let float_src = matches!(frame.data, filmcraft_frame::PixelData::RgbaF32(_));
+    let table = t.as_ref().filter(|_| !float_src).map(|t| &t.table);
+    let converted: Vec<(filmcraft_frame::Region, Vec<f32>)> = parts.iter().map(|r| frame.to_linear_f32_region(n, table, *r)).collect();
+    let h = converted.first().map_or(0, |(r, _)| r.h);
+    let w: usize = converted.iter().filter(|(r, _)| r.h == h).map(|(r, _)| r.w).sum();
+    let mut img = Image::new(w, h);
+    let mut x0 = 0;
+    for (r, px) in converted.iter().filter(|(r, _)| r.h == h) {
+        for y in 0..h {
+            let (from, to) = (y * r.w * 4, (y * w + x0) * 4);
+            if let (Some(src), Some(dst)) = (px.get(from..from + r.w * 4), img.px.get_mut(to..to + r.w * 4)) {
+                dst.copy_from_slice(src);
+            }
+        }
+        x0 += r.w;
+    }
+    for (_, px) in converted {
+        filmcraft_frame::pool::recycle_f32(px);
+    }
+    if let Some(t) = t.filter(|t| t.has_pixel_stage()) {
+        img.map_rgb(|c, _, _| t.apply(c));
+    }
+    img
+}
+
 /// Working space → monitor (SDR BT.709) for a non-plain pipeline; no-op otherwise.
 pub fn to_display(img: &mut Image, pipe: &ColorPipeline) {
     if display_is_identity(pipe) {

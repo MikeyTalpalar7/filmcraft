@@ -22,7 +22,7 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use filmcraft_frame::{AudioBuffer, Chroma, PixelData, VideoFrame};
-use filmcraft_media::{FrameRequest, MediaError, MediaInfo, MediaSource, Projection, SharedReader, SharedSource, Spherical, StereoLayout};
+use filmcraft_media::{FrameRequest, MediaError, MediaInfo, MediaSource, Projection, SharedReader, SharedSource, SphereArea, Spherical, StereoLayout};
 use filmcraft_time::Tick;
 use rayon::prelude::*;
 
@@ -195,7 +195,7 @@ fn front_weight(tf: f64, tb: f64) -> f64 {
 #[cfg(test)]
 fn stitch_plane(rig: &Rig, front: Plane, back: Plane, ow: usize, oh: usize) -> Vec<u8> {
     let map = StitchMap::new(rig, (front.x0, front.size), (back.x0, back.size), ow, oh);
-    stitch_with(&map, front, back)
+    stitch_with(&map, front, back, 0..oh, std::slice::from_ref(&(0..ow)))
 }
 
 /// Largest grid step (output pixels) of a [`StitchMap`].
@@ -250,18 +250,21 @@ impl StitchMap {
     }
 }
 
-/// One plane of the stitched picture, as `map` says to read `front` and `back`.
-fn stitch_with(map: &StitchMap, front: Plane, back: Plane) -> Vec<u8> {
+/// One plane of the stitched picture, as `map` says to read `front` and `back`: the pixels in
+/// `rows` and `cols` (the rest black).
+fn stitch_with(map: &StitchMap, front: Plane, back: Plane, rows: std::ops::Range<usize>, cols: &[std::ops::Range<usize>]) -> Vec<u8> {
     let (ow, oh, gw, step) = (map.ow, map.oh, map.gw, map.step.max(1));
     let mut out = vec![0u8; ow.saturating_mul(oh)];
     if ow == 0 || oh == 0 || map.nodes.len() < gw * (oh.saturating_sub(1) / step + 2) {
         return out;
     }
     let inv = 1.0 / step as f32;
-    out.par_chunks_mut(ow).enumerate().for_each(|(y, row)| {
+    out.par_chunks_mut(ow).enumerate().filter(|(y, _)| rows.contains(y)).for_each(|(y, row)| {
         let (gj, ty) = (y / step, (y % step) as f32 * inv);
         let (top, bot) = (&map.nodes[gj * gw..(gj + 1) * gw], &map.nodes[(gj + 1) * gw..(gj + 2) * gw]);
-        for (x, px) in row.iter_mut().enumerate() {
+        let pixels = cols.iter().flat_map(|c| c.clone()).filter(|&x| x < ow);
+        for x in pixels {
+            let Some(px) = row.get_mut(x) else { continue };
             let (gi, tx) = (x / step, (x % step) as f32 * inv);
             let (a, b, c, d) = (top[gi], top[gi + 1], bot[gi], bot[gi + 1]);
             let v: [f64; 5] = std::array::from_fn(|k| {
@@ -366,8 +369,8 @@ pub struct InsvSource {
     cal: Calibration,
     /// The back lens's rotation, measured on the first stitched frame.
     rig: Mutex<Option<Rig>>,
-    /// The last stitched frame: (time, height, frame).
-    last: Mutex<Option<(Tick, u32, Arc<VideoFrame>)>>,
+    /// The last stitched frame: (time, height, the part of it filled, frame).
+    last: Mutex<Option<(Tick, u32, SphereArea, Arc<VideoFrame>)>>,
     /// Stitch maps of the plane sizes in use (luma and chroma, at the sizes asked for).
     maps: Mutex<Vec<Arc<StitchMap>>>,
 }
@@ -451,14 +454,16 @@ impl InsvSource {
         m
     }
 
-    fn stitch(&self, req: FrameRequest) -> Result<Arc<VideoFrame>, MediaError> {
+    /// The stitched frame at `req`, with only `area` of it filled (the rest black).
+    fn stitch(&self, req: FrameRequest, area: SphereArea) -> Result<Arc<VideoFrame>, MediaError> {
         let full = self.info.video.as_ref().map_or(0, |v| v.height);
         let scale = if req.scale.is_finite() { req.scale.clamp(1.0 / 16.0, 1.0) } else { 1.0 };
         let oh = ((full as f32 * scale).round() as u32).max(64) & !1;
         let t = req.time.max(Tick::ZERO);
-        if let Some((lt, lh, f)) = self.last.lock().unwrap_or_else(PoisonError::into_inner).as_ref()
+        if let Some((lt, lh, la, f)) = self.last.lock().unwrap_or_else(PoisonError::into_inner).as_ref()
             && *lt == t
             && *lh == oh
+            && la.contains(&area)
         {
             return Ok(f.clone());
         }
@@ -513,7 +518,14 @@ impl InsvSource {
                     (Some(a), Some(b)) => {
                         let (a, b) = (view(a, fx0, fsize), view(b, bx0, bsize));
                         let map = self.map(&rig, [a.3, a.4, b.3, b.4], pw, ph);
-                        stitch_with(&map, Plane { px: &a.0, w: a.1, h: a.2, x0: a.3, size: a.4 }, Plane { px: &b.0, w: b.1, h: b.2, x0: b.3, size: b.4 })
+                        let (rows, cols) = area.spans(pw, ph);
+                        stitch_with(
+                            &map,
+                            Plane { px: &a.0, w: a.1, h: a.2, x0: a.3, size: a.4 },
+                            Plane { px: &b.0, w: b.1, h: b.2, x0: b.3, size: b.4 },
+                            rows,
+                            &cols,
+                        )
                     }
                     _ => vec![0; pw * ph],
                 }
@@ -531,7 +543,7 @@ impl InsvSource {
         };
         let color = if yuv.is_some() { ff.color } else { filmcraft_color::ColorInfo::SRGB_FULL };
         let frame = Arc::new(VideoFrame { width: ow as u32, height: oh, data, color, par: (1, 1), pts: ff.pts });
-        *self.last.lock().unwrap_or_else(PoisonError::into_inner) = Some((t, oh, frame.clone()));
+        *self.last.lock().unwrap_or_else(PoisonError::into_inner) = Some((t, oh, area, frame.clone()));
         Ok(frame)
     }
 
@@ -548,7 +560,10 @@ impl MediaSource for InsvSource {
         &self.info
     }
     fn video_frame(&self, req: FrameRequest) -> Result<Arc<VideoFrame>, MediaError> {
-        self.stitch(req)
+        self.stitch(req, SphereArea::WHOLE)
+    }
+    fn video_frame_area(&self, req: FrameRequest, area: SphereArea) -> Result<Arc<VideoFrame>, MediaError> {
+        self.stitch(req, area)
     }
     fn audio(&self, start: i64, frames: usize, sample_rate: u32) -> Result<AudioBuffer, MediaError> {
         self.audio_source().audio(start, frames, sample_rate)

@@ -86,6 +86,68 @@ fn sample_dir(img: &Image, d: V3) -> [f32; 4] {
     sample_wrap(img, (lon / TAU + 0.5) * img.w as f64, (0.5 - lat / PI) * img.h as f64)
 }
 
+/// A 360° picture `w`×`h` of which `img` holds the part from column `x0` (running on round the
+/// ±180° seam) and row `y0`: VR Reframe reads the whole picture, or only the part its view
+/// reaches ([`reframe_area`]).
+#[derive(Clone, Copy)]
+pub(crate) struct Sphere<'a> {
+    pub img: &'a Image,
+    pub x0: usize,
+    pub y0: usize,
+    pub w: usize,
+    pub h: usize,
+}
+
+impl<'a> Sphere<'a> {
+    pub fn whole(img: &'a Image) -> Self {
+        Sphere { img, x0: 0, y0: 0, w: img.w, h: img.h }
+    }
+
+    /// The pixel at (`x`, `y`) of the whole picture (x wrapping, y clamped), from the part held
+    /// (its nearest pixel for one outside it).
+    #[inline]
+    fn get(&self, x: isize, y: isize) -> [f32; 4] {
+        let (w, h) = (self.w.max(1) as isize, self.h.max(1) as isize);
+        let (iw, ih) = (self.img.w.max(1) as isize, self.img.h.max(1) as isize);
+        let lx = (x.rem_euclid(w) - self.x0 as isize).rem_euclid(w);
+        // past the part's right edge: the nearer of its two edges
+        let lx = if lx < iw {
+            lx
+        } else if lx - (iw - 1) <= w - lx {
+            iw - 1
+        } else {
+            0
+        };
+        let ly = (y.clamp(0, h - 1) - self.y0 as isize).clamp(0, ih - 1);
+        if self.img.px.is_empty() {
+            return [0.0; 4];
+        }
+        self.img.get(lx as usize, ly as usize)
+    }
+
+    /// [`sample_wrap`] on the whole picture.
+    fn sample(&self, x: f64, y: f64) -> [f32; 4] {
+        let fx = x - 0.5;
+        let fy = (y - 0.5).clamp(0.0, (self.h.max(1) - 1) as f64);
+        let (x0, y0) = (fx.floor(), fy.floor());
+        let (tx, ty) = ((fx - x0) as f32, (fy - y0) as f32);
+        let (x0, y0) = (x0 as isize, y0 as isize);
+        let (a, b, c, d) = (self.get(x0, y0), self.get(x0 + 1, y0), self.get(x0, y0 + 1), self.get(x0 + 1, y0 + 1));
+        let mut o = [0.0; 4];
+        for k in 0..4 {
+            let top = a[k] + (b[k] - a[k]) * tx;
+            let bot = c[k] + (d[k] - c[k]) * tx;
+            o[k] = top + (bot - top) * ty;
+        }
+        o
+    }
+
+    fn sample_dir(&self, d: V3) -> [f32; 4] {
+        let (lon, lat) = lonlat(d);
+        self.sample((lon / TAU + 0.5) * self.w as f64, (0.5 - lat / PI) * self.h as f64)
+    }
+}
+
 /// Widest view [`view_dir`] draws, degrees (a whole turn would put the antipode on every edge).
 pub const MAX_VIEW_FOV: f64 = 359.0;
 
@@ -324,9 +386,9 @@ fn cam(e: &EffectInstance, cx: &FxCtx, ids: &[&str; 7]) -> Cam {
 }
 
 /// The colour `cam` sees at (`nx`, `ny`) of its view (x −1…1 across, y scaled the same).
-fn shade(src: &Image, cam: &Cam, shape: Shape, nx: f64, ny: f64) -> [f32; 4] {
+fn shade(src: &Sphere, cam: &Cam, shape: Shape, nx: f64, ny: f64) -> [f32; 4] {
     match morph_dir(nx, ny, cam.fov, cam.lenses, shape) {
-        Some((d, a)) => sample_dir(src, mvec(&cam.r, d)).map(|c| c * a),
+        Some((d, a)) => src.sample_dir(mvec(&cam.r, d)).map(|c| c * a),
         None => [0.0; 4],
     }
 }
@@ -343,7 +405,7 @@ struct Split {
 
 /// The colour at (`fx`, `fy`), 0…1 across the frame `aspect` (height / width) high, of the
 /// split screen with views `a` and `b`.
-fn split_px(src: &Image, (a, b): (&Cam, &Cam), sp: &Split, shape: Shape, (fx, fy): (f64, f64), aspect: f64) -> [f32; 4] {
+fn split_px(src: &Sphere, (a, b): (&Cam, &Cam), sp: &Split, shape: Shape, (fx, fy): (f64, f64), aspect: f64) -> [f32; 4] {
     let along = if sp.axis == 1 { fy } else { fx };
     let first = if sp.soft > 0.0 {
         1.0 - f64::from(smoothstep((sp.at - sp.soft) as f32, (sp.at + sp.soft) as f32, along as f32))
@@ -433,8 +495,6 @@ pub(crate) fn reframe_exact(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
 }
 
 fn reframe_with(img: &mut Image, e: &EffectInstance, cx: &FxCtx, layout: u32, use_map: bool) {
-    use super::reframe_motion::{choice_morph, reframe_value};
-    let deg = |id| reframe_value(e, id, cx.t);
     let target = match (layout, cx.env) {
         (0, Some(env)) => {
             let (sw, sh) = env.sequence_size();
@@ -443,8 +503,60 @@ fn reframe_with(img: &mut Image, e: &EffectInstance, cx: &FxCtx, layout: u32, us
         }
         _ => None,
     };
-    let a = cam(e, cx, &CAM_A);
-    let shape = Shape { twist: deg("twist"), stretch: deg("stretch"), center: deg("planet_size") };
+    let (a, split) = views(e, cx);
+    let shape = view_shape(e, cx);
+    per_view(img, layout, |v| {
+        let src = v.clone();
+        let (w, h) = (v.w, v.h);
+        let (tw, th) = target.filter(|(tw, th)| *tw >= 1.0 && *th >= 1.0).unwrap_or((w as f64, h as f64));
+        let frame = ViewFrame { x0: (w as f64 - tw) * 0.5, y0: (h as f64 - th) * 0.5, tw, th };
+        draw_view(v, &Sphere::whole(&src), &a, split.as_ref(), shape, &frame, use_map);
+    });
+}
+
+/// Paint the view of `a` (and the split screen's second view) into `out` where `frame` says, from
+/// the 360° picture `src`; transparent elsewhere.
+fn draw_view(out: &mut Image, src: &Sphere, a: &Cam, split: Option<&(Cam, Split)>, shape: Shape, frame: &ViewFrame, use_map: bool) {
+    let (w, h) = (out.w, out.h);
+    let ViewFrame { x0, y0, tw, th } = *frame;
+    // the view runs a pixel past its edge, so a view whose edge falls between pixels (drawn
+    // smaller, then enlarged by Motion) has no see-through rim
+    let (mx, my) = (1.0 / tw, 1.0 / th);
+    // one view: read through a coarse map of where it looks (most of the work)
+    let map = if split.is_none() && use_map { Some(ReframeMap::new(src, a, shape, frame, w, h)) } else { None };
+    out.px.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
+        for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let (fx, fy) = ((x as f64 + 0.5 - x0) / tw, (y as f64 + 0.5 - y0) / th);
+            let inside = (-mx..=1.0 + mx).contains(&fx) && (-my..=1.0 + my).contains(&fy);
+            let (fx, fy) = (fx.clamp(0.0, 1.0), fy.clamp(0.0, 1.0));
+            *px = if !inside {
+                [0.0; 4]
+            } else if let Some((b, sp)) = split {
+                split_px(src, (a, b), sp, shape, (fx, fy), th / tw)
+            } else if let Some(c) = map.as_ref().and_then(|m| m.read(src, x, y)) {
+                c
+            } else {
+                shade(src, a, shape, fx * 2.0 - 1.0, (1.0 - fy * 2.0) * th / tw)
+            };
+        }
+    });
+}
+
+/// The VR Reframe [`crate::item_layer_ex`] may draw straight at its size on screen
+/// ([`reframe_view`]) instead of over the whole 360° picture: the item's first effect to run, one
+/// frame layout, and nothing that needs the whole picture's geometry (masks, effects that read
+/// other frames).
+pub(crate) fn direct_reframe(item: &filmcraft_project::TrackItem) -> Option<&EffectInstance> {
+    let mut fx = item.effects.iter().filter(|e| e.enabled && e.def().is_some_and(|d| !d.intrinsic) && !filmcraft_project::graphic::is_layer(e));
+    let e = fx.next().filter(|e| e.effect == "vr_reframe" && chv(e, "frame_layout") == 0)?;
+    let clean = |e: &EffectInstance| e.masks.is_empty() && !super::is_temporal(&e.effect);
+    (clean(e) && fx.all(clean) && !item.has_opacity_masks()).then_some(e)
+}
+
+/// The views of a VR Reframe at a moment: A, and B with the split when the screen is split.
+fn views(e: &EffectInstance, cx: &FxCtx) -> (Cam, Option<(Cam, Split)>) {
+    use super::reframe_motion::{choice_morph, reframe_value};
+    let deg = |id| reframe_value(e, id, cx.t);
     let split = match chv(e, "split") {
         axis @ (1 | 2) => Some((
             cam(e, cx, &CAM_B),
@@ -457,37 +569,107 @@ fn reframe_with(img: &mut Image, e: &EffectInstance, cx: &FxCtx, layout: u32, us
         )),
         _ => None,
     };
-    per_view(img, layout, |v| {
-        let src = v.clone();
-        let (w, h) = (v.w, v.h);
-        let (tw, th) = target.filter(|(tw, th)| *tw >= 1.0 && *th >= 1.0).unwrap_or((w as f64, h as f64));
-        let (x0, y0) = ((w as f64 - tw) * 0.5, (h as f64 - th) * 0.5);
-        // the view runs a pixel past its edge, so a view whose edge falls between pixels (drawn
-        // smaller, then enlarged by Motion) has no see-through rim
-        let (mx, my) = (1.0 / tw, 1.0 / th);
-        let frame = ViewFrame { x0, y0, tw, th };
-        // one view: read through a coarse map of where it looks (most of the work)
-        let map = if split.is_none() && use_map { Some(ReframeMap::new(&src, &a, shape, &frame, w, h)) } else { None };
-        v.px.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
-            for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                let (fx, fy) = ((x as f64 + 0.5 - x0) / tw, (y as f64 + 0.5 - y0) / th);
-                let inside = (-mx..=1.0 + mx).contains(&fx) && (-my..=1.0 + my).contains(&fy);
-                let (fx, fy) = (fx.clamp(0.0, 1.0), fy.clamp(0.0, 1.0));
-                *px = if !inside {
-                    [0.0; 4]
-                } else if let Some((b, sp)) = &split {
-                    split_px(&src, (&a, b), sp, shape, (fx, fy), th / tw)
-                } else if let Some(c) = map.as_ref().and_then(|m| m.read(&src, x, y)) {
-                    c
-                } else {
-                    shade(&src, &a, shape, fx * 2.0 - 1.0, (1.0 - fy * 2.0) * th / tw)
-                };
+    (cam(e, cx, &CAM_A), split)
+}
+
+fn view_shape(e: &EffectInstance, cx: &FxCtx) -> Shape {
+    let deg = |id| super::reframe_motion::reframe_value(e, id, cx.t);
+    Shape { twist: deg("twist"), stretch: deg("stretch"), center: deg("planet_size") }
+}
+
+/// The share (1/16…1) of a `src_w`-wide 360° picture's size that gives a VR Reframe view drawn
+/// `vw`×`vh` at least one source pixel per view pixel where its view is densest, so decoding (and
+/// stitching) no more than that loses nothing the view would show.
+pub(crate) fn reframe_want(e: &EffectInstance, cx: &FxCtx, (vw, vh): (usize, usize), src_w: u32) -> f32 {
+    let (a, split) = views(e, cx);
+    let shape = view_shape(e, cx);
+    let (vw, vh) = (vw.max(1) as f64, vh.max(1) as f64);
+    let aspect = vh / vw;
+    let step = 2.0 / vw;
+    let angle = |p: V3, q: V3| dot(p, q).clamp(-1.0, 1.0).acos();
+    // the smallest turn between neighbouring view pixels, over a grid across the view
+    let mut finest = f64::INFINITY;
+    for c in std::iter::once(&a).chain(split.as_ref().map(|(b, _)| b)) {
+        for i in 0..=16 {
+            for j in 0..=16 {
+                let (nx, ny) = (-1.0 + 2.0 * f64::from(i) / 16.0, (1.0 - 2.0 * f64::from(j) / 16.0) * aspect);
+                let dir = |x: f64, y: f64| morph_dir(x, y, c.fov, c.lenses, shape).map(|(d, _)| d);
+                let (Some(p), Some(r), Some(u)) = (dir(nx, ny), dir(nx + step, ny), dir(nx, ny - step)) else { continue };
+                finest = finest.min(angle(p, r).min(angle(p, u)));
             }
-        });
-    });
+        }
+    }
+    if !(finest.is_finite() && finest > 0.0) {
+        return 1.0;
+    }
+    // source pixels per radian round the equator: src_w / 2π
+    ((TAU / finest) / f64::from(src_w.max(1))).clamp(1.0 / 16.0, 1.0) as f32
+}
+
+/// The part of the 360° picture a VR Reframe view `vw`×`vh` reads (both views of a split screen),
+/// with some to spare: where the directions it looks in fall, over a grid across the view, the
+/// largest stretch of longitude none of them reaches left out. All round when it nears a pole.
+pub(crate) fn reframe_area(e: &EffectInstance, cx: &FxCtx, (vw, vh): (usize, usize)) -> filmcraft_media::SphereArea {
+    use filmcraft_media::SphereArea;
+    const N: u32 = 32;
+    let (a, split) = views(e, cx);
+    let shape = view_shape(e, cx);
+    let aspect = vh.max(1) as f64 / vw.max(1) as f64;
+    let mut us: Vec<f64> = Vec::new();
+    let (mut v0, mut v1) = (1.0f64, 0.0f64);
+    for c in std::iter::once(&a).chain(split.as_ref().map(|(b, _)| b)) {
+        for i in 0..=N {
+            for j in 0..=N {
+                let (nx, ny) = (-1.0 + 2.0 * f64::from(i) / f64::from(N), (1.0 - 2.0 * f64::from(j) / f64::from(N)) * aspect);
+                let Some((d, _)) = morph_dir(nx, ny, c.fov, c.lenses, shape) else { continue };
+                let (lon, lat) = lonlat(mvec(&c.r, d));
+                us.push(lon / TAU + 0.5);
+                let v = 0.5 - lat / PI;
+                (v0, v1) = (v0.min(v), v1.max(v));
+            }
+        }
+    }
+    if us.is_empty() {
+        return SphereArea::WHOLE;
+    }
+    // between grid points the view reaches a little further: a grid cell's worth, and more
+    let spare = 3.0 / f64::from(N);
+    let (v0, v1) = ((v0 - spare * 0.5).max(0.0), (v1 + spare * 0.5).min(1.0));
+    // near a pole every longitude is close by
+    if v0 < 0.08 || v1 > 0.92 {
+        return SphereArea { u0: 0.0, u1: 1.0, v0: if v0 < 0.08 { 0.0 } else { v0 as f32 }, v1: if v1 > 0.92 { 1.0 } else { v1 as f32 } };
+    }
+    us.sort_by(f64::total_cmp);
+    // the widest gap between neighbouring longitudes (round the seam included)
+    let (mut gap, mut after) = (us[0] + 1.0 - us[us.len() - 1], us[0]);
+    for p in us.windows(2) {
+        if p[1] - p[0] > gap {
+            (gap, after) = (p[1] - p[0], p[1]);
+        }
+    }
+    let span = 1.0 - gap;
+    if gap < spare * 2.0 || span + spare * 2.0 >= 1.0 {
+        return SphereArea { u0: 0.0, u1: 1.0, v0: v0 as f32, v1: v1 as f32 };
+    }
+    let u0 = after - spare;
+    SphereArea { u0: u0 as f32, u1: (u0 + span + spare * 2.0) as f32, v0: v0 as f32, v1: v1 as f32 }
+}
+
+/// VR Reframe's view drawn `w`×`h` from the 360° picture `src` (any size): what [`reframe`] draws
+/// inside the view's rectangle, without the rest of the layer. The image has a pixel more on each
+/// side, where the view runs on past its edge (so the view's edge, placed between pixels, has no
+/// see-through rim): the view starts at (1, 1).
+pub(crate) fn reframe_view(src: &Sphere, e: &EffectInstance, cx: &FxCtx, w: usize, h: usize) -> Image {
+    let (a, split) = views(e, cx);
+    let (w, h) = (w.max(1), h.max(1));
+    let mut out = Image::new(w + 2, h + 2);
+    let frame = ViewFrame { x0: 1.0, y0: 1.0, tw: w as f64, th: h as f64 };
+    draw_view(&mut out, src, &a, split.as_ref(), view_shape(e, cx), &frame, true);
+    out
 }
 
 /// Where a reframed view sits in its layer (pixels): its corner and size.
+#[derive(Clone, Copy)]
 struct ViewFrame {
     x0: f64,
     y0: f64,
@@ -512,7 +694,7 @@ struct ReframeMap {
 }
 
 impl ReframeMap {
-    fn new(src: &Image, cam: &Cam, shape: Shape, f: &ViewFrame, w: usize, h: usize) -> Self {
+    fn new(src: &Sphere, cam: &Cam, shape: Shape, f: &ViewFrame, w: usize, h: usize) -> Self {
         let (gw, gh) = (w.saturating_sub(1) / REFRAME_GRID + 2, h.saturating_sub(1) / REFRAME_GRID + 2);
         let (sw, sh) = (src.w as f64, src.h as f64);
         let mut nodes = vec![[f64::NAN; 2]; gw * gh];
@@ -550,7 +732,7 @@ impl ReframeMap {
 
     /// The colour at layer pixel (`x`, `y`) through the grid, or None when its cell is worked out
     /// exactly.
-    fn read(&self, src: &Image, x: usize, y: usize) -> Option<[f32; 4]> {
+    fn read(&self, src: &Sphere, x: usize, y: usize) -> Option<[f32; 4]> {
         let (gi, gj) = (x / REFRAME_GRID, y / REFRAME_GRID);
         if !*self.smooth.get(gj * (self.gw - 1) + gi)? || gi + 1 >= self.gw {
             return None;
@@ -562,7 +744,7 @@ impl ReframeMap {
         let (tx, ty) = (((x % REFRAME_GRID) as f64 + 0.0) / REFRAME_GRID as f64, ((y % REFRAME_GRID) as f64) / REFRAME_GRID as f64);
         let top = (ux(a) + (ux(b) - ux(a)) * tx, a[1] + (b[1] - a[1]) * tx);
         let bot = (ux(c) + (ux(d) - ux(c)) * tx, c[1] + (d[1] - c[1]) * tx);
-        Some(sample_wrap(src, top.0 + (bot.0 - top.0) * ty, top.1 + (bot.1 - top.1) * ty))
+        Some(src.sample(top.0 + (bot.0 - top.0) * ty, top.1 + (bot.1 - top.1) * ty))
     }
 }
 

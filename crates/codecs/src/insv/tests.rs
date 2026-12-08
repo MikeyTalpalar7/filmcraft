@@ -175,3 +175,44 @@ fn the_stitch_map_matches_the_exact_stitch() {
         assert!(mean < 0.5, "{ow}: mean difference {mean}");
     }
 }
+
+/// Stitching only part of the picture (what a VR Reframe view reaches) gives exactly the full
+/// stitch's pixels inside it, round the ±180° seam too, and leaves the rest black.
+#[test]
+fn stitching_an_area_matches_the_full_stitch_inside_it() {
+    let (size, cal) = (256usize, Calibration::nominal());
+    let rig = Rig::new(cal, [0.5, 0.2, -0.3]);
+    let tex = |seed: u32| -> &'static [u8] {
+        (0..size * size).map(|i| ((i as u32).wrapping_mul(2654435761) ^ seed).wrapping_shr(9) as u8).collect::<Vec<u8>>().leak()
+    };
+    let (f, b) = (tex(3), tex(4));
+    let plane = |px: &'static [u8]| Plane { px, w: size, h: size, x0: 0.0, size: size as f64 };
+    let (ow, oh) = (720usize, 360usize);
+    let map = StitchMap::new(&rig, (0.0, size as f64), (0.0, size as f64), ow, oh);
+    let full = stitch_with(&map, plane(f), plane(b), 0..oh, std::slice::from_ref(&(0..ow)));
+    for area in [
+        SphereArea { u0: 0.3, u1: 0.55, v0: 0.2, v1: 0.8 },
+        // across the seam: 0.9 … 1.15
+        SphereArea { u0: 0.9, u1: 1.15, v0: 0.1, v1: 0.6 },
+        SphereArea { u0: 0.0, u1: 1.0, v0: 0.4, v1: 0.5 },
+    ] {
+        let (rows, cols) = area.spans(ow, oh);
+        let part = stitch_with(&map, plane(f), plane(b), rows.clone(), &cols);
+        let mut inside = 0usize;
+        for y in 0..oh {
+            for x in 0..ow {
+                let i = y * ow + x;
+                if rows.contains(&y) && cols.iter().any(|c| c.contains(&x)) {
+                    assert_eq!(part[i], full[i], "{area:?} at ({x}, {y})");
+                    inside += 1;
+                } else {
+                    assert_eq!(part[i], 0, "{area:?} at ({x}, {y}) outside");
+                }
+            }
+        }
+        // the area's own pixels are all there
+        let (x0, y0) = ((area.u0 * ow as f32) as usize % ow, (area.v0 * oh as f32) as usize);
+        assert!(rows.contains(&y0) && cols.iter().any(|c| c.contains(&x0)), "{area:?}");
+        assert!(inside >= ((area.u1 - area.u0) * ow as f32 * (area.v1 - area.v0) * oh as f32) as usize, "{area:?}: {inside}");
+    }
+}

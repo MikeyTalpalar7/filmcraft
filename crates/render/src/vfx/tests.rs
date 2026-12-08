@@ -1370,6 +1370,87 @@ mod pipeline {
         assert!(e.px.iter().all(|v| v.is_finite()));
     }
 
+    /// `img` averaged over 5×5 pixels: what it looks like without its finest detail.
+    fn soften(img: &Image) -> Image {
+        let mut o = img.clone();
+        for y in 0..img.h {
+            for x in 0..img.w {
+                let (x0, x1, y0, y1) = (x.saturating_sub(2), (x + 3).min(img.w), y.saturating_sub(2), (y + 3).min(img.h));
+                let n = ((x1 - x0) * (y1 - y0)) as f32;
+                for c in 0..4 {
+                    let sum: f32 = (y0..y1).flat_map(|yy| (x0..x1).map(move |xx| (yy, xx))).map(|(yy, xx)| img.px[(yy * img.w + xx) * 4 + c]).sum();
+                    o.px[(y * img.w + x) * 4 + c] = sum / n;
+                }
+            }
+        }
+        o
+    }
+
+    /// A VR Reframe drawn straight at its size on screen, from the 360° picture decoded no larger
+    /// than the view needs, looks like reframing the whole source-sized layer: in a frame wider and
+    /// taller than the footage, zoomed and moved by Motion, at half resolution, split, and as a
+    /// little planet.
+    #[test]
+    fn vr_reframe_drawn_at_its_size_matches_reframing_the_whole_layer() {
+        use std::sync::atomic::Ordering;
+        let r = FrameRate::FPS_24;
+        let render = |seq_size: (u32, u32), e: &EffectInstance, motion: Option<(f64, (f64, f64))>, opts: RenderOptions, whole: bool| {
+            let mut p = Project::new("vr");
+            let mut map = SourceMap::default();
+            let ocean = add(&mut p, &mut map, GeneratorSource::demo(DemoScene::OceanSunset));
+            let settings = SequenceSettings { width: seq_size.0, height: seq_size.1, frame_rate: r, ..Default::default() };
+            let seq = p.new_sequence("s", settings, 1, 0, None);
+            let mut ti = p.make_track_item(ocean, TrackKind::Video, Tick::ZERO, TimeRange::new(Tick::ZERO, r.tick_of(48)), r).unwrap();
+            ti.effects.push(e.clone());
+            if let Some((scale, pos)) = motion
+                && let Some(m) = ti.effect_mut("motion")
+            {
+                m.params.get_mut("scale").unwrap().value = ParamValue::Float(scale);
+                m.params.get_mut("position").unwrap().value = ParamValue::Vec2(filmcraft_geom::Vec2::new(pos.0, pos.1));
+            }
+            p.sequence_mut(seq).unwrap().video_tracks[0].items.push(ti);
+            crate::REFRAME_WHOLE_LAYER.store(whole, Ordering::SeqCst);
+            let img = render_sequence(&p, seq, r.tick_of(1), opts, &map);
+            crate::REFRAME_WHOLE_LAYER.store(false, Ordering::SeqCst);
+            img
+        };
+        let mean_diff = |a: &Image, b: &Image| a.px.iter().zip(&b.px).map(|(x, y)| (x - y).abs()).sum::<f32>() / a.px.len().max(1) as f32;
+        let mut aimed = inst("vr_reframe");
+        setf(&mut aimed, "pan", 40.0);
+        setf(&mut aimed, "tilt", 15.0);
+        setf(&mut aimed, "fov", 70.0);
+        let mut split = aimed.clone();
+        set(&mut split, "split", ParamValue::Choice(1));
+        setf(&mut split, "pan2", -120.0);
+        let mut seam = aimed.clone();
+        setf(&mut seam, "pan", 178.0);
+        let mut planet = inst("vr_reframe");
+        set(&mut planet, "view", ParamValue::Choice(1));
+        let half = RenderOptions { scale: 0.5, ..RenderOptions::default() };
+        let cases: [(&str, (u32, u32), &EffectInstance, Option<(f64, (f64, f64))>, RenderOptions); 7] = [
+            ("vertical", (90, 160), &aimed, None, RenderOptions::default()),
+            ("wide", (160, 90), &aimed, None, RenderOptions::default()),
+            ("zoomed and moved", (90, 160), &aimed, Some((150.0, (30.0, 90.0))), RenderOptions::default()),
+            ("half resolution", (90, 160), &aimed, None, half),
+            ("split", (90, 160), &split, None, RenderOptions::default()),
+            ("little planet", (120, 120), &planet, None, RenderOptions::default()),
+            ("across the ±180° seam", (90, 160), &seam, None, RenderOptions::default()),
+        ];
+        for (name, size, e, motion, opts) in cases {
+            let direct = render(size, e, motion, opts, false);
+            let whole = render(size, e, motion, opts, true);
+            assert_eq!((direct.w, direct.h), (whole.w, whole.h));
+            // Pixel for pixel they differ only where the scene has detail finer than a pixel (the
+            // sun's glints): the whole layer point-samples the full-size source, the view a source
+            // no larger than it needs, and a zoomed view is drawn at its size rather than enlarged.
+            let m = mean_diff(&direct, &whole);
+            let softened = max_diff(&soften(&direct), &soften(&whole));
+            assert!(m < 0.003, "{name}: mean difference {m}");
+            assert!(softened < 0.15, "{name}: largest difference once softened {softened}");
+            assert!(direct.px.iter().all(|v| v.is_finite()), "{name}");
+        }
+    }
+
     /// The share of a frame's pixels left uncovered (transparent).
     fn uncovered(img: &Image) -> f64 {
         let n = img.px.chunks(4).filter(|p| p[3] < 0.99).count();

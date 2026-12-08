@@ -290,10 +290,74 @@ impl FrameRequest {
     }
 }
 
+/// The part of a 360° (equirectangular) picture a view reads, as fractions of its width (`u0` to
+/// `u1`, which may run past 1 to wrap round the ±180° seam) and height (`v0` to `v1`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SphereArea {
+    pub u0: f32,
+    pub u1: f32,
+    pub v0: f32,
+    pub v1: f32,
+}
+
+impl SphereArea {
+    pub const WHOLE: SphereArea = SphereArea { u0: 0.0, u1: 1.0, v0: 0.0, v1: 1.0 };
+
+    /// Whether it reaches all the way round.
+    pub fn all_round(&self) -> bool {
+        // a span that is not a number counts as all round too
+        (self.u1 - self.u0).partial_cmp(&1.0) != Some(std::cmp::Ordering::Less)
+    }
+
+    /// Whether `o` lies inside it.
+    pub fn contains(&self, o: &SphereArea) -> bool {
+        if !(self.v0 <= o.v0 && o.v1 <= self.v1) {
+            return false;
+        }
+        if self.all_round() {
+            return true;
+        }
+        if o.all_round() {
+            return false;
+        }
+        // compare with `o` turned to start at or after this one's start
+        let shift = (self.u0 - o.u0).max(0.0).ceil();
+        let (a, b) = (o.u0 + shift, o.u1 + shift);
+        self.u0 <= a && b <= self.u1
+    }
+
+    /// The rows and runs of columns of a `pw`×`ph` equirectangular picture inside it, with a few
+    /// pixels to spare (for reading between pixels next to its edge): one run, or two where it
+    /// passes the ±180° seam (the one from its start first).
+    pub fn spans(&self, pw: usize, ph: usize) -> (std::ops::Range<usize>, Vec<std::ops::Range<usize>>) {
+        const SPARE: f64 = 3.0;
+        let (fw, fh) = (pw as f64, ph as f64);
+        let y0 = ((f64::from(self.v0) * fh - SPARE).floor().max(0.0) as usize).min(ph);
+        let y1 = ((f64::from(self.v1) * fh + SPARE).ceil().max(0.0) as usize).clamp(y0, ph);
+        let x0 = (f64::from(self.u0) * fw - SPARE).floor();
+        let x1 = (f64::from(self.u1) * fw + SPARE).ceil();
+        let run = |r: std::ops::Range<usize>| std::iter::once(r).collect();
+        if self.all_round() || !(x0.is_finite() && x1.is_finite()) || x1 - x0 >= fw {
+            return (y0..y1, run(0..pw));
+        }
+        let start = x0.rem_euclid(fw);
+        let (a, b) = ((start as usize).min(pw), (start + (x1 - x0)) as usize);
+        let cols = if b <= pw { run(a..b) } else { vec![a..pw, 0..(b - pw).min(pw)] };
+        (y0..y1, cols)
+    }
+}
+
 pub trait MediaSource: Send + Sync {
     fn info(&self) -> &MediaInfo;
     /// The frame displayed at media time `req.time`.
     fn video_frame(&self, req: FrameRequest) -> Result<Arc<VideoFrame>>;
+    /// [`video_frame`](Self::video_frame) for a view of a 360° picture that reads only `area` of
+    /// it: a source that makes the picture (stitching it from lenses) may fill only that part,
+    /// leaving the rest black. Other sources return the whole frame.
+    fn video_frame_area(&self, req: FrameRequest, area: SphereArea) -> Result<Arc<VideoFrame>> {
+        let _ = area;
+        self.video_frame(req)
+    }
     /// Like [`video_frame`](Self::video_frame), but a source may leave the container's display
     /// rotation to the caller: the frame comes with the clockwise quarter turns still to apply
     /// to it (0: upright, as `video_frame` returns it).
@@ -468,5 +532,25 @@ mod importable_tests {
         let mut edge = vec![vec![0.0; 1]];
         resample_window_into(&[vec![1.0]], 1, 1, 1, 2, &mut edge);
         assert_eq!(edge, vec![vec![0.5]]);
+    }
+}
+
+#[cfg(test)]
+mod sphere_area_tests {
+    use super::SphereArea;
+
+    #[test]
+    fn an_area_contains_what_lies_inside_it_round_the_seam_too() {
+        let a = SphereArea { u0: 0.2, u1: 0.5, v0: 0.1, v1: 0.9 };
+        assert!(a.contains(&SphereArea { u0: 0.25, u1: 0.45, v0: 0.2, v1: 0.8 }));
+        assert!(!a.contains(&SphereArea { u0: 0.15, u1: 0.45, v0: 0.2, v1: 0.8 }));
+        assert!(!a.contains(&SphereArea { u0: 0.25, u1: 0.45, v0: 0.0, v1: 0.8 }));
+        assert!(!a.contains(&SphereArea::WHOLE));
+        let seam = SphereArea { u0: 0.9, u1: 1.2, v0: 0.0, v1: 1.0 };
+        assert!(seam.contains(&SphereArea { u0: 0.05, u1: 0.15, v0: 0.3, v1: 0.4 }), "past the seam");
+        assert!(seam.contains(&SphereArea { u0: 0.95, u1: 1.1, v0: 0.3, v1: 0.4 }));
+        assert!(!seam.contains(&SphereArea { u0: 0.5, u1: 0.6, v0: 0.3, v1: 0.4 }));
+        assert!(SphereArea::WHOLE.contains(&seam));
+        assert!(SphereArea::WHOLE.all_round() && !seam.all_round());
     }
 }

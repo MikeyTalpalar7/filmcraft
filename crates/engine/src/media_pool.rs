@@ -679,6 +679,16 @@ impl MediaSource for DamagedAsSlate {
             r => r,
         }
     }
+    /// The inner source's part of a 360° frame; failures go through [`Self::video_frame`].
+    fn video_frame_area(&self, req: FrameRequest, area: filmcraft_media::SphereArea) -> filmcraft_media::Result<Arc<VideoFrame>> {
+        match self.inner.video_frame_area(req, area) {
+            Ok(f) => {
+                self.failures.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.item);
+                Ok(f)
+            }
+            Err(_) => self.video_frame(req),
+        }
+    }
     /// The inner source's unturned frame. A success resets the failure count; a failure goes
     /// through [`Self::video_frame`], which counts it and draws the slate once the file is damaged.
     fn video_frame_unturned(&self, req: FrameRequest) -> filmcraft_media::Result<(Arc<VideoFrame>, u8)> {
@@ -719,11 +729,15 @@ impl MediaSource for ProxySource {
         &self.info
     }
     fn video_frame(&self, req: FrameRequest) -> filmcraft_media::Result<Arc<VideoFrame>> {
+        self.video_frame_area(req, filmcraft_media::SphereArea::WHOLE)
+    }
+    /// The proxy's frame (only `area` of it filled, for a 360° proxy that is stitched).
+    fn video_frame_area(&self, req: FrameRequest, area: filmcraft_media::SphereArea) -> filmcraft_media::Result<Arc<VideoFrame>> {
         let full = self.info.video.as_ref().ok_or(MediaError::NoStream("video"))?;
         let pv = self.proxy.info().video.as_ref().map(|v| (v.width, v.height)).unwrap_or((full.width, full.height));
         // ask the proxy for the scale relative to its own size
         let k = (full.width as f32 / pv.0.max(1) as f32).max(1.0);
-        let f = self.proxy.video_frame(FrameRequest { time: req.time, scale: (req.scale * k).min(1.0) })?;
+        let f = self.proxy.video_frame_area(FrameRequest { time: req.time, scale: (req.scale * k).min(1.0) }, area)?;
         let want_h = (f.width as f64 * full.height as f64 / full.width.max(1) as f64).round() as u32;
         if want_h.abs_diff(f.height) <= 1 {
             return Ok(f);

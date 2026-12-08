@@ -596,13 +596,24 @@ pub(crate) fn item_layer_ex(
         // anything else takes the general path below, with the frame already fetched
         fetched = Some((src, frame, n));
     }
-    let mut layer = match fetched {
-        Some((src, frame, n)) => media_image(project, seq, item, t, MediaFrame { src: &src, frame: &frame, n }, want),
-        None => base_layer(project, seq, item, t, opts, sources, want)?,
+    // a clip that VR Reframes first: its view drawn straight at its size on screen
+    let direct = if opts.effects && fetched.is_none() && !reframe_whole_layer() { vfx::direct_reframe(item) } else { None };
+    let reframed = direct.and_then(|e| direct_reframe_layer(project, seq, item, t, opts, sources, tc, e, &motion, src_size, want).map(|l| (l, e)));
+    let (mut layer, m, px_scale, done) = match reframed {
+        Some(((view, m, px_scale), e)) => (view, m, px_scale, Some(e)),
+        None => {
+            let layer = match fetched {
+                Some((src, frame, n)) => media_image(project, seq, item, t, MediaFrame { src: &src, frame: &frame, n }, want),
+                None => base_layer(project, seq, item, t, opts, sources, want)?,
+            };
+            let px_scale = layer.w as f32 / src_size.0.max(1) as f32;
+            // layer px → source px → sequence px → output px
+            let m = Affine::scale(opts.scale as f64, opts.scale as f64)
+                .then_apply(&motion)
+                .then_apply(&Affine::scale(1.0 / px_scale as f64, 1.0 / px_scale as f64));
+            (layer, m, px_scale, None)
+        }
     };
-    let px_scale = layer.w as f32 / src_size.0.max(1) as f32;
-    // layer px → source px → sequence px → output px
-    let m = Affine::scale(opts.scale as f64, opts.scale as f64).then_apply(&motion).then_apply(&Affine::scale(1.0 / px_scale as f64, 1.0 / px_scale as f64));
     // Effect sizes scale with the picture actually decoded over the width the project stored for the
     // media; a stored width far off the file's (a damaged or crafted project) must not blow them up.
     let mask_scale = px_scale;
@@ -622,6 +633,9 @@ pub(crate) fn item_layer_ex(
             working: seq.settings.color.working,
         };
         for e in item.effects.iter().filter(|e| e.def().is_some_and(|d| !d.intrinsic) && !filmcraft_project::graphic::is_layer(e)) {
+            if done.is_some_and(|d| std::ptr::eq(e, d)) {
+                continue;
+            }
             if filmcraft_media::cancel::cancelled() {
                 return None;
             }
@@ -632,6 +646,117 @@ pub(crate) fn item_layer_ex(
     let placed = if layer.w == w && layer.h == h && identity_placement(&m) { layer } else { layer.transformed(w, h, &m) };
     let (op, bl) = opacity_blend(item, mt);
     Some(Layer::Full { image: placed, opacity: op, blend: bl, opaque: false })
+}
+
+/// Tests compare [`direct_reframe_layer`] with reframing the whole layer: this turns the first off.
+#[cfg(test)]
+pub(crate) static REFRAME_WHOLE_LAYER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn reframe_whole_layer() -> bool {
+    #[cfg(test)]
+    {
+        REFRAME_WHOLE_LAYER.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+/// [`item_layer_ex`] for a clip whose first effect is VR Reframe ([`vfx::direct_reframe`]): the
+/// view drawn straight at its size on screen, from the 360° picture decoded (and, for Insta360
+/// clips, stitched) no larger than the view needs, instead of reframing a layer as large as the
+/// source, most of it outside the view: only the part of the picture the view reaches is decoded
+/// (stitched) and colour managed. With the view's placement in the output and its pixels
+/// per source pixel; None to reframe the whole layer as usual (a view too large to draw).
+#[allow(clippy::too_many_arguments)]
+fn direct_reframe_layer(
+    project: &Project,
+    seq: &Sequence,
+    item: &TrackItem,
+    t: Tick,
+    opts: RenderOptions,
+    sources: &dyn SourceProvider,
+    tc: &str,
+    e: &filmcraft_project::EffectInstance,
+    motion: &Affine,
+    src_size: (u32, u32),
+    layer_want: f32,
+) -> Option<(Image, Affine, f32)> {
+    let (sw, sh) = (f64::from(src_size.0.max(1)), f64::from(src_size.1.max(1)));
+    let seq_size = (seq.settings.width, seq.settings.height);
+    let k = vfx::reframe_shrink(seq_size, src_size);
+    // the view's rectangle in source pixels, centred as VR Reframe draws it in a source-sized layer
+    let (tw, th) = (f64::from(seq_size.0.max(1)) * k, f64::from(seq_size.1.max(1)) * k);
+    let (x0, y0) = ((sw - tw) * 0.5, (sh - th) * 0.5);
+    let to_out = Affine::scale(opts.scale as f64, opts.scale as f64).then_apply(motion);
+    let lin = to_out.a.hypot(to_out.b).max(to_out.c.hypot(to_out.d));
+    let (vw, vh) = ((tw * lin).ceil(), (th * lin).ceil());
+    if !(vw.is_finite() && vh.is_finite() && (1.0..=8192.0).contains(&vw) && (1.0..=8192.0).contains(&vh)) {
+        return None;
+    }
+    let (vw, vh) = (vw as usize, vh as usize);
+    let mt = item.effect_time_at(t);
+    let cx = effects::FxCtx {
+        t: mt,
+        px_scale: 1.0,
+        mask_scale: 1.0,
+        seconds: (t - item.start).seconds(),
+        timecode: tc,
+        clip_name: &item.name,
+        project: Some(project),
+        env: None,
+        frame_rate: seq.settings.frame_rate.as_f64(),
+        working: seq.settings.color.working,
+    };
+    // no more of the picture's detail than the view needs, nor than reframing the whole layer took
+    let want = vfx::reframe_want(e, &cx, (vw, vh), src_size.0).min(layer_want);
+    let area = vfx::reframe_area(e, &cx, (vw, vh));
+    let (part, x0p, y0p, fw, fh) = sphere_part(project, seq, item, t, opts, sources, want, area)?;
+    let sphere = vfx::Sphere { img: &part, x0: x0p, y0: y0p, w: fw, h: fh };
+    let view = vfx::reframe_view(&sphere, e, &cx, vw, vh);
+    filmcraft_frame::pool::recycle_f32(part.px);
+    // view px → (past its one-pixel rim) source px → output px
+    let m = to_out.then_apply(&Affine::translate(x0, y0)).then_apply(&Affine::scale(tw / vw as f64, th / vh as f64)).then_apply(&Affine::translate(-1.0, -1.0));
+    Some((view, m, (vw as f64 / tw) as f32))
+}
+
+/// The part of a 360° clip's picture that `area` covers, decoded at `want` of its size and colour
+/// managed ([`base_layer`] for that part only): the image, its column and row in the whole
+/// picture, and the whole picture's size. The whole picture when a part can't be taken alone (a
+/// clip blending frames, a nested sequence).
+#[allow(clippy::too_many_arguments)]
+fn sphere_part(
+    project: &Project,
+    seq: &Sequence,
+    item: &TrackItem,
+    t: Tick,
+    opts: RenderOptions,
+    sources: &dyn SourceProvider,
+    want: f32,
+    area: filmcraft_media::SphereArea,
+) -> Option<(Image, usize, usize, usize, usize)> {
+    let src_size = source_size(project, item.item)?;
+    let media = project.item(item.item).is_some_and(|p| matches!(p.kind, ItemKind::Media(_) | ItemKind::Subclip { .. }));
+    if media
+        && let Some(src) = sources.source(item.item)
+        && media_interpolation(item, t, &src, seq.settings.frame_rate).is_none()
+    {
+        let req = FrameRequest { time: video_source_time(item, t, src.info().frame_rate()), scale: want };
+        let frame = src.video_frame_area(req, area).ok()?;
+        let n = decimation(frame.width as f32, src_size.0 as f32 * want);
+        let (fw, fh) = frame.decimated_size(n);
+        let (rows, cols) = area.spans(fw, fh);
+        let parts: Vec<filmcraft_frame::Region> =
+            cols.iter().map(|c| filmcraft_frame::Region { x: c.start, y: rows.start, w: c.len(), h: rows.len() }).collect();
+        let img = colorman::decode_parts(project, item.item, &frame, n, &seq.settings.color, &parts);
+        if img.w > 0 && img.h > 0 {
+            return Some((img, cols.first().map_or(0, |c| c.start), rows.start, fw, fh));
+        }
+    }
+    let img = base_layer(project, seq, item, t, opts, sources, want)?;
+    let (w, h) = (img.w, img.h);
+    Some((img, 0, 0, w, h))
 }
 
 /// The layer of a plain media frame (see [`item_layer_ex`]): only the part with alpha when the frame
